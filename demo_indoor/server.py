@@ -186,6 +186,7 @@ class Robot:
         self.nav = nav_saved()
         self.stop_ev = threading.Event()
         self.events = []
+        self.gyro_ok = True
         threading.Thread(target=self.loop, daemon=True).start()
 
     # ---- pose: wheels + gyro, in the arena frame
@@ -294,14 +295,20 @@ class Robot:
             return
         (ml, mr), _ = self.mcu.wheels()
         v_meas = (ml + mr) / 2 / 60 * rd.WHEEL_C * WHEEL_SCALE
+        gyro_ok = now - self.imu.t < 0.15
         with self.lock:
+            if not gyro_ok:                      # gyro silent (being reset): turn the heading by the wheels
+                self.h_off += (mr - ml) / 60 * rd.WHEEL_C * WHEEL_SCALE / TRACK * dt
+            if gyro_ok != self.gyro_ok:
+                self.gyro_ok = gyro_ok
+                self.event("gyro " + ("back" if gyro_ok else "silent: heading from the wheels"))
             h = self.h
             self.x += v_meas * dt * math.cos(h)
             self.y += v_meas * dt * math.sin(h)
             if self.nav and self.lid.t != self.scan_t and self.lid.scan is not None:   # new scan -> map
                 self.scan_t = self.lid.t
                 self.cm.update(self.lid.scan, (self.x, self.y, h))
-            if abs(ml) < 0.5 and abs(mr) < 0.5 and self.v_cmd == 0 and self.w_cmd == 0:
+            if gyro_ok and abs(ml) < 0.5 and abs(mr) < 0.5 and self.v_cmd == 0 and self.w_cmd == 0:
                 self.imu.bias += 0.02 * self.imu.gz                              # standing still: track gyro bias
 
             v = w = 0.0

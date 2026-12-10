@@ -108,13 +108,25 @@ class Imu(threading.Thread):
         self.stop = threading.Event()
 
     def run(self):
-        last = None
+        # The BNO085 can stop signalling INT for good; the watchdog hard-resets it when samples stop.
+        last, dog = None, self.imu.Watchdog(self.bno, 0.3)
+        self.resets = 0
         while not self.stop.is_set():
-            if not self.imu.wait_sample(self.bno, 0.2):
+            try:
+                if not self.imu.wait_sample(self.bno, dog.remaining() or 0.001):
+                    if dog.check():
+                        self.resets, last = dog.resets, None
+                        print(f"IMU: no data for 0.3 s, reset the BNO085 (#{dog.resets})", flush=True)
+                    continue
+                g = self.bno._readings.pop(self.GYRO, None)
+            except Exception as e:                 # a failed read or reset: try again shortly
+                print(f"IMU error: {e!r}", flush=True)
+                last, dog.last = None, time.monotonic()
+                time.sleep(0.2)
                 continue
-            g = self.bno._readings.pop(self.GYRO, None)
             if g is None:
                 continue
+            dog.fed()
             now = time.monotonic()
             self.gz = g[2] - self.bias
             if last is not None:
