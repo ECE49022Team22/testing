@@ -1,6 +1,6 @@
 # Indoor demo: drive from any phone, or tap a point and let it drive there
 
-`server.py` serves a phone page with the live camera, the LiDAR and an arena map (10 ft x 10 ft by default), and two
+`server.py` serves a phone page with the live camera, the LiDAR and an arena map (30 ft x 10 ft by default, robot starting at (15, 0) ft facing 90 deg), and two
 ways to drive:
 
 - **Drive (RC):** a hold-to-drive joystick. Forward is refused when the LiDAR sees something just ahead of the bumper.
@@ -15,7 +15,7 @@ The **operator page** (the same address with `?op=<key>`, key in `~/.config/cosm
 
 ## Run it
 ```
-cd ~/testing && .venv/bin/python demo_indoor/server.py               # arena 3.05 x 3.05 m, port 8200
+cd ~/testing && .venv/bin/python demo_indoor/server.py               # arena 9.14 x 3.05 m, port 8200
 .venv/bin/python demo_indoor/server.py --arena 3.0 4.0 --start 0.5 0.5 90
 ```
 Or as the boot service, if installed by `demo_net/setup_network.sh`: `sudo systemctl start|stop|status cosmo-demo`.

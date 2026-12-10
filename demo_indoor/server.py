@@ -51,6 +51,7 @@ CMD_TIMEOUT = 0.35         # s: an RC command older than this counts as zero
 TURN_S = 90.0              # s: a driver's turn when others are waiting
 IDLE_S = 15.0              # s: a driver whose page stops polling loses control
 RES = 0.05                 # m, planning grid
+FT = 0.3048                # m per foot
 LETHAL_OBS, SOFT_OBS = 0.36, 0.65     # m from a LiDAR obstacle: forbidden / costly (robot centre; pivoting corners ~0.4)
 # Chassis for masking the robot's own returns: local_nav's outline, but 6 cm longer at the back, where the open lid
 # shows up (x = -0.34 m). Otherwise the map would draw a trail of fake obstacles behind the robot.
@@ -58,6 +59,16 @@ BODY = (FOOTPRINT[0] - 0.06, FOOTPRINT[1], FOOTPRINT[2], FOOTPRINT[3])
 LETHAL_EDGE = 0.22         # m: the robot centre stays this far inside the arena edge
 ARRIVE_M = 0.10
 LOOKAHEAD = 0.35
+
+
+NAV_FILE = os.path.expanduser("~/.config/cosmo_demo_nav")    # operator's navigation switch, kept across reboots
+
+
+def nav_saved():
+    try:
+        return open(NAV_FILE).read().strip() != "off"
+    except OSError:
+        return True
 
 
 def wrap(a):
@@ -154,13 +165,14 @@ class Robot:
             time.sleep(0.05)
         missing = [n for n, ok in (("LiDAR", self.lid.scan is not None), ("motor board", self.mcu.row is not None),
                                    ("gyro", self.imu.t != 0)) if not ok]
-        if missing:
-            raise SystemExit(f"no data from: {', '.join(missing)}")
+        if missing:          # keep going: the page should still come up and say what's missing; driving is
+            print(f"WARNING: no data yet from: {', '.join(missing)} (driving blocked until it arrives)", flush=True)
         self.mcu.stop()
-        xs = []
-        while len(xs) < 60:
-            xs.append(self.imu.gz); time.sleep(0.02)
-        self.imu.bias += sum(xs) / len(xs)                    # gyro bias, standing still
+        if self.imu.t:
+            xs = []
+            while len(xs) < 60:
+                xs.append(self.imu.gz); time.sleep(0.02)
+            self.imu.bias += sum(xs) / len(xs)                # gyro bias, standing still
         # starts STOPPED: the page is public, and the robot may be on a table. The operator presses Resume.
         self.mode, self.estop, self.msg = "idle", True, "STOPPED by the operator"
         self.rc = (0.0, 0.0, 0.0)                             # v, w, time
@@ -169,6 +181,9 @@ class Robot:
         self.blocked_since = None
         self.set_pose(*start)
         self.v_cmd = self.w_cmd = 0.0
+        # Navigation features (go-to, map, LiDAR, obstacle stop). Off: RC only, no LiDAR needed, and the page
+        # shows nothing about them. For a demo with the LiDAR out: the operator watches instead of the guard.
+        self.nav = nav_saved()
         self.stop_ev = threading.Event()
         self.events = []
         threading.Thread(target=self.loop, daemon=True).start()
@@ -219,6 +234,8 @@ class Robot:
             self.rc = (max(-RC_V_BACK, min(RC_V, v)), max(-RC_W, min(RC_W, w)), time.monotonic())
 
     def command_goto(self, gx, gy):
+        if not self.nav:
+            return "not available"
         W, H = self.arena
         if not (0 <= gx <= W and 0 <= gy <= H):
             return "that point is outside the arena"
@@ -231,6 +248,19 @@ class Robot:
             self.msg = f"driving to ({gx:.2f}, {gy:.2f}) m"
             self.event("goto", goal=[round(gx, 2), round(gy, 2)])
         return None
+
+    def set_nav(self, on):
+        with self.lock:
+            self.nav = bool(on)
+            if not self.nav and self.mode == "goto":
+                self.mode, self.goal, self.path = "idle", None, None
+            self.msg = "ready"
+        try:
+            os.makedirs(os.path.dirname(NAV_FILE), exist_ok=True)
+            open(NAV_FILE, "w").write("on" if on else "off")
+        except OSError:
+            pass
+        self.event("nav " + ("on" if on else "off"))
 
     def halt(self, msg="stopped"):
         with self.lock:
@@ -256,34 +286,41 @@ class Robot:
             time.sleep(max(0.0, 0.05 - (time.monotonic() - now)))
 
     def tick(self, now, dt):
+        if self.mcu.row is None or self.imu.t == 0:                     # no motor telemetry / gyro yet
+            with self.lock:
+                self.v_cmd = self.w_cmd = 0.0
+                self.msg = "waiting for the " + ("motor board" if self.mcu.row is None else "gyro")
+            self.mcu.drive(0.0, 0.0)
+            return
         (ml, mr), _ = self.mcu.wheels()
         v_meas = (ml + mr) / 2 / 60 * rd.WHEEL_C * WHEEL_SCALE
         with self.lock:
             h = self.h
             self.x += v_meas * dt * math.cos(h)
             self.y += v_meas * dt * math.sin(h)
-            if self.lid.t != self.scan_t and self.lid.scan is not None:      # new scan -> map
+            if self.nav and self.lid.t != self.scan_t and self.lid.scan is not None:   # new scan -> map
                 self.scan_t = self.lid.t
                 self.cm.update(self.lid.scan, (self.x, self.y, h))
             if abs(ml) < 0.5 and abs(mr) < 0.5 and self.v_cmd == 0 and self.w_cmd == 0:
                 self.imu.bias += 0.02 * self.imu.gz                              # standing still: track gyro bias
 
             v = w = 0.0
-            lidar_ok = now - self.lid.t < 0.5
+            lidar_ok = now - self.lid.t < 0.5 or not self.nav            # nav off: the LiDAR isn't needed
             mcu_ok = now - self.mcu.t < 0.5
-            if self.estop:
+            if not lidar_ok or not mcu_ok:                                # a missing sensor is the news
+                self.msg = ("waiting for the LiDAR (no scans: check its power and cable)" if not lidar_ok
+                            else "waiting for the motor board")
+            elif self.estop:
                 self.msg = "STOPPED by the operator"
-            elif not lidar_ok or not mcu_ok:
-                self.msg = "waiting for the " + ("LiDAR" if not lidar_ok else "motor board")
             elif self.mode == "rc":
                 rv, rw, rt = self.rc
                 if now - rt < CMD_TIMEOUT:
                     v, w = rv, rw
-                    if v > 0 and self.front_blocked(v):
+                    if self.nav and v > 0 and self.front_blocked(v):
                         v, self.msg = 0.0, "obstacle ahead: forward blocked (turn or back up)"
                     else:
                         self.msg = "driving (RC)"
-            elif self.mode == "goto":
+            elif self.mode == "goto" and self.nav:
                 v, w = self.follow(now, h)
             self.v_cmd, self.w_cmd = v, w
         vl, vr = v - w * TRACK / 2, v + w * TRACK / 2
@@ -345,8 +382,15 @@ class Robot:
         self.msg = f"driving to ({gx:.2f}, {gy:.2f}) m: {dist:.2f} m to go"
         return v, w
 
-    def snapshot(self):
+    def snapshot(self, op=False):
         with self.lock:
+            if not self.nav:
+                g = self.mcu.row
+                out = dict(mode=self.mode, estop=self.estop, msg=self.msg, nav=False,
+                           v=round(self.v_cmd, 2), w=round(self.w_cmd, 2),
+                           wheels=None if g is None else dict(left=round(g[6] * rd.LEFT_SIGN, 1),
+                                                             right=round(g[1] * rd.RIGHT_SIGN, 1)))
+                return out
             h = self.h
             scan = self.lid.scan
             pts = []
@@ -361,7 +405,7 @@ class Robot:
             W, H = self.arena
             occ = occ[(occ[:, 0] > -0.6) & (occ[:, 0] < W + 0.6) & (occ[:, 1] > -0.6) & (occ[:, 1] < H + 0.6)]
             g = self.mcu.row
-            return dict(pose=[round(self.x, 3), round(self.y, 3), round(h, 3)], mode=self.mode, estop=self.estop,
+            return dict(nav=True, pose=[round(self.x, 3), round(self.y, 3), round(h, 3)], mode=self.mode, estop=self.estop,
                         msg=self.msg, goal=self.goal, path=[[round(a, 2), round(b, 2)] for a, b in (self.path or [])],
                         pts=pts, occ=np.round(occ, 2).tolist(), arena=list(self.arena),
                         v=round(self.v_cmd, 2), w=round(self.w_cmd, 2),
@@ -546,7 +590,7 @@ def make_handler(robot, cam, ctl, op_key, page):
                 c = ctl.touch(sid) if sid else {}
                 if time.monotonic() - net["t"] > 30:
                     net["info"], net["t"] = network_info(), time.monotonic()
-                s = robot.snapshot()
+                s = robot.snapshot(q.get("op") == op_key)
                 s.update(control=c, op=q.get("op") == op_key, net=net["info"], cam=cam.ok)
                 if s["op"]:
                     s["events"] = robot.events[-8:]
@@ -597,6 +641,8 @@ def make_handler(robot, cam, ctl, op_key, page):
                 elif path == "/op/kick":
                     ctl.kick()
                     robot.halt("the operator ended that turn")
+                elif path == "/op/nav":
+                    robot.set_nav(bool(q.get("on")))
                 elif path == "/op/takeover":
                     ctl.claim(sid, force=True)
                 return self.json({"ok": True})
@@ -617,6 +663,8 @@ def make_handler(robot, cam, ctl, op_key, page):
                 if path == "/stop":
                     robot.halt("stopped")
                     return self.json({"ok": True})
+                if path in ("/setpose", "/goto") and not robot.nav:
+                    return self.send(404, "text/plain", b"not found")
                 if path == "/setpose":
                     robot.set_pose(float(q["x"]), float(q["y"]), float(q["h"]))
                     robot.event("setpose", pose=[round(float(q["x"]), 2), round(float(q["y"]), 2)])
@@ -646,8 +694,8 @@ def operator_key():
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--arena", type=float, nargs=2, default=(3.05, 3.05), metavar=("W", "H"),
-                    help="arena size, m (default 10 ft x 10 ft)")
+    ap.add_argument("--arena", type=float, nargs=2, default=(30 * FT, 10 * FT), metavar=("W", "H"),
+                    help="arena size, m (default 30 ft x 10 ft, the demo floor)")
     ap.add_argument("--start", type=float, nargs=3, default=None, metavar=("X", "Y", "HEADING_DEG"),
                     help="where the robot starts (default: bottom middle, facing up)")
     ap.add_argument("--port", type=int, default=8200)
@@ -655,7 +703,7 @@ def main():
                     help="start ready to drive (default: STOPPED until the operator presses Resume)")
     a = ap.parse_args()
     W, H = a.arena
-    sx, sy, sh = a.start or (W / 2, 0.45, 90.0)
+    sx, sy, sh = a.start or (15 * FT, 0.0, 90.0)     # demo floor: (15 ft, 0 ft), facing up (+y)
     robot = Robot((W, H), (sx, sy, math.radians(sh)))
     if a.unlocked:
         robot.estop, robot.msg = False, "ready"

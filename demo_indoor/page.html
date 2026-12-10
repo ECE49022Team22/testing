@@ -14,7 +14,8 @@ header h1{font-size:17px;margin:0;font-weight:700}
 .dot{width:9px;height:9px;border-radius:50%;background:var(--bad);flex:none}.dot.ok{background:var(--go)}
 main{max-width:1100px;margin:0 auto;padding:12px 16px 24px}
 .views{display:grid;gap:12px;grid-template-columns:1fr}
-@media(min-width:820px){.views{grid-template-columns:1fr 1fr}}
+@media(min-width:820px){.views{grid-template-columns:1fr 1fr}.views.solo{grid-template-columns:1fr;max-width:720px;margin:0 auto}}
+.hide{display:none!important}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;overflow:hidden}
 .card h2{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin:0;padding:8px 12px}
 #cam{display:block;width:100%;aspect-ratio:4/3;background:#000;object-fit:cover}
@@ -51,7 +52,7 @@ footer{color:var(--muted);font-size:12px;margin-top:18px;line-height:1.6}
 <main>
   <div class="views">
     <div class="card"><h2>Camera</h2><img id="cam" alt="robot camera"></div>
-    <div class="card"><h2>Map &middot; LiDAR</h2><canvas id="map"></canvas>
+    <div class="card" id="mapcard"><h2>Map &middot; LiDAR</h2><canvas id="map"></canvas>
       <div class="legend"><span><i style="background:var(--pts)"></i>LiDAR</span><span><i style="background:var(--obst)"></i>obstacle</span>
       <span><i style="background:var(--path)"></i>planned path</span><span><i style="background:#2a78d655;border:1px solid var(--accent)"></i>arena (1 ft grid)</span></div>
       <div class="stat"><span>speed <b id="spd">0.00</b> m/s</span><span>wheels <b id="whl">–</b> rpm</span><span>position <b id="pos">–</b></span></div>
@@ -60,7 +61,7 @@ footer{color:var(--muted);font-size:12px;margin-top:18px;line-height:1.6}
 
   <div id="ctl"><button id="claim" class="primary">Take control</button><div id="ctlinfo"></div></div>
 
-  <div class="tabs"><button id="t-rc" class="on">Drive (RC)</button><button id="t-go">Go to a point</button></div>
+  <div class="tabs" id="tabs"><button id="t-rc" class="on">Drive (RC)</button><button id="t-go">Go to a point</button></div>
   <div class="pane on" id="p-rc">
     <div id="pad"><div class="lbl" style="top:5%">forward</div><div class="lbl" style="bottom:5%">back</div><div id="knob"></div></div>
     <div class="hint">Drag to drive &middot; let go to stop</div>
@@ -77,6 +78,9 @@ footer{color:var(--muted);font-size:12px;margin-top:18px;line-height:1.6}
   <div id="op"><h3>Operator</h3>
     <div class="row"><button id="o-stop" class="danger">STOP robot</button><button id="o-resume" class="go">Resume</button></div>
     <div class="row" style="margin-top:8px"><button id="o-kick">End this turn</button><button id="o-take">Take over</button></div>
+    <div class="row" style="margin-top:8px"><button id="o-nav"></button></div>
+    <div class="hint" style="text-align:left">Navigation off: visitors see only the camera and RC driving: no map, no go-to,
+    nothing about the LiDAR, and <b>no automatic obstacle stop</b> (watch the robot). Kept across reboots.</div>
     <div id="events"></div>
   </div>
   <footer id="net"></footer>
@@ -107,6 +111,14 @@ if (OP) $('op').style.display = 'block';
 $('o-stop').onclick = () => post('/op/stop'); $('o-resume').onclick = () => post('/op/resume');
 $('o-kick').onclick = () => post('/op/kick'); $('o-take').onclick = () => post('/op/takeover');
 $('b-stop').onclick = () => post('/stop');
+$('o-nav').onclick = () => post('/op/nav', {on: !(S && S.nav)});
+function showNav(on) {                 // navigation off: no map, no go-to tab: RC driving only
+  $('mapcard').classList.toggle('hide', !on); $('tabs').classList.toggle('hide', !on);
+  document.querySelector('.views').classList.toggle('solo', !on);
+  if (!on) { tab('rc'); }
+  $('o-nav').textContent = on ? 'Navigation features: ON (tap to turn off)' : 'Navigation features: OFF (tap to turn on)';
+  $('o-nav').className = on ? 'go' : '';
+}
 function setTool(t) { tool = t; $('b-pose').classList.toggle('on', t === 'pose'); $('b-goal').classList.toggle('on', t === 'goal');
   $('gohint').textContent = t === 'pose' ? 'Press on the map where the robot is now, and drag toward the way it faces.'
     : 'Tap the map where the robot should go. It plans a path around obstacles and drives there.'; }
@@ -132,11 +144,11 @@ document.addEventListener('visibilitychange', () => { if (document.hidden) jup()
 
 // ---- map
 const cv = $('map'), cx = cv.getContext('2d');
-let view = {x0: -0.5, y0: -0.5, size: 4.05};
+let view = {x0: -0.5, y0: -0.5, u: 100};            // u: canvas pixels per metre (same on both axes)
 function fit() { const r = cv.getBoundingClientRect(), d = devicePixelRatio || 1; cv.width = r.width * d; cv.height = r.height * d; }
 window.addEventListener('resize', fit);
-const X = x => (x - view.x0) / view.size * cv.width, Y = y => cv.height - (y - view.y0) / view.size * cv.height;
-const unX = px => view.x0 + px / cv.width * view.size, unY = py => view.y0 + (cv.height - py) / cv.height * view.size;
+const X = x => (x - view.x0) * view.u, Y = y => cv.height - (y - view.y0) * view.u;
+const unX = px => view.x0 + px / view.u, unY = py => view.y0 + (cv.height - py) / view.u;
 function mapXY(e) { const r = cv.getBoundingClientRect(), d = cv.width / r.width;
   return [unX((e.clientX - r.left) * d), unY((e.clientY - r.top) * d)]; }
 
@@ -149,11 +161,14 @@ function robotShape(x, y, h, fill, stroke) {
   cx.beginPath(); cx.moveTo(X(x), Y(y)); cx.lineTo(X(x + c * 0.42), Y(y + s * 0.42)); cx.strokeStyle = '#fff'; cx.lineWidth = 3; cx.stroke();
 }
 function draw() {
+  if (!S || !S.nav) return;
   if (!cv.width) fit();
   cx.clearRect(0, 0, cv.width, cv.height);
-  if (!S) return;
-  const [W, H] = S.arena; view.size = Math.max(W, H) + 1.0; view.x0 = W / 2 - view.size / 2; view.y0 = H / 2 - view.size / 2;
-  const u = cv.width / view.size;
+  const [W, H] = S.arena, M = 0.5;                     // the map takes the arena's shape, 0.5 m margin all round
+  const ar = `${(W + 2 * M).toFixed(3)} / ${(H + 2 * M).toFixed(3)}`;
+  if (cv.style.aspectRatio !== ar) { cv.style.aspectRatio = ar; fit(); }
+  view.x0 = -M; view.y0 = -M; view.u = cv.width / (W + 2 * M);
+  const u = view.u;
   cx.fillStyle = '#2a78d61c'; cx.fillRect(X(0), Y(H), W * u, H * u);
   cx.strokeStyle = '#ffffff12'; cx.lineWidth = 1; cx.beginPath();
   for (let f = 0.3048; f < W; f += 0.3048) { cx.moveTo(X(f), Y(0)); cx.lineTo(X(f), Y(H)); }
@@ -170,7 +185,7 @@ function draw() {
   if (ghost) robotShape(ghost[0], ghost[1], ghost[2], '#ffffff22', '#fff');
 }
 let down = null;
-cv.addEventListener('pointerdown', e => { if (!driving) { flash('Tap "Take control" first'); return; }
+cv.addEventListener('pointerdown', e => { if (!S || !S.nav) return; if (!driving) { flash('Tap "Take control" first'); return; }
   e.preventDefault(); cv.setPointerCapture(e.pointerId); down = mapXY(e);
   if (tool === 'pose') ghost = [down[0], down[1], S ? S.pose[2] : Math.PI / 2]; draw(); });
 cv.addEventListener('pointermove', e => { if (!down || tool !== 'pose') return; const p = mapXY(e);
@@ -194,9 +209,10 @@ function poll() {
       : c.queue_pos ? `In line: #${c.queue_pos} of ${c.queue_len}` : c.has_driver ? 'Someone else is driving: join the queue for a turn'
       : 'Nobody is driving'; $('ctlinfo').textContent += ` · ${c.watchers || 1} watching`;
     document.querySelectorAll('#p-rc,#p-go').forEach(p => p.style.opacity = driving ? 1 : .5);
+    showNav(!!j.nav);
     $('spd').textContent = j.v.toFixed(2);
     $('whl').textContent = j.wheels ? `${j.wheels.left.toFixed(0)} / ${j.wheels.right.toFixed(0)}` : '–';
-    $('pos').textContent = `${j.pose[0].toFixed(2)}, ${j.pose[1].toFixed(2)} m · ${(j.pose[2] * 180 / Math.PI).toFixed(0)}°`;
+    if (j.pose) $('pos').textContent = `(${(j.pose[0] / 0.3048).toFixed(1)}, ${(j.pose[1] / 0.3048).toFixed(1)}) ft · ${(j.pose[2] * 180 / Math.PI).toFixed(0)}°`;
     if (j.op && j.events) $('events').textContent = j.events.map(e => `${e.t} ${e.kind}${e.goal ? ' ' + e.goal : ''}`).join('\n');
     const n = j.net || {}; $('net').innerHTML = (n.tailscale ? `Public: https://${n.tailscale}/ &middot; ` : '') +
       `Robot ${n.host || ''}: ${(n.ips || []).join(', ')}`;
